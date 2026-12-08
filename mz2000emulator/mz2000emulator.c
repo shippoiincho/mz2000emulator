@@ -7,8 +7,6 @@
 //  GP4: Green
 //  GP6: Audio
 
-//#define PREBUILD_BINARY         // Genetate Prebuild Binary
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,19 +32,20 @@
 #include "Z80.h"
 #include "mzmisc.h"
 
-#ifndef PREBUILD_BINARY
-#include "mzrom.h"
-#else 
-#include "mzrom_prebuild.h"
-#endif
-
 #include "lfs.h"
 
-//#define USE_KANJI
+// ROM Data                 at
+// IPL.ROM(2000)     2KiB    0x10050000
+// IPL.ROM(80B)      2KiB    0x10054000
+// FONT.ROM          2KiB    0x10058000
+// KANJI.ROM(OPTION)         0x10060000
 
-#ifdef USE_KANJI
-#include "mzkanji.h"
-#endif
+#define ROMBASE 0x10050000u
+
+uint8_t *mzipl    =(uint8_t *)(ROMBASE);
+uint8_t *mzipl0   =(uint8_t *)(ROMBASE+0x4000);
+uint8_t *mzfont   =(uint8_t *)(ROMBASE+0x8000);
+uint8_t *mzkanji   =(uint8_t *)(ROMBASE+0x10000);
 
 // VGAout configuration
 
@@ -77,7 +76,8 @@ struct repeating_timer timer,timer2;
 static Z80 cpu;
 uint32_t cpu_clocks=0;
 uint32_t cpu_ei=0;
-int exec_reti;
+volatile int exec_reti;
+volatile int exec_reset;
 
 uint32_t cputrace=0;
 
@@ -143,9 +143,14 @@ uint32_t uart_cycle;
 //#define TAPE1 245
 //#define TAPE0 123
 
+//
 #define TAPE1 186
 #define TAPE0 90
 
+//#define TAPE1 164
+//#define TAPE0 83
+
+//
 //#define TAPE1 147
 //#define TAPE0 74
 
@@ -620,6 +625,10 @@ uint8_t tapein() {
                 bitcount=8;
                 bytecount=0;
                 checksum=0;
+// TEST
+                lfs_file_seek(&lfs,&lfs_file,-2,LFS_SEEK_END);
+                lfs_file_read(&lfs,&lfs_file,&tapebyte,1);
+
                 tape_ptr=tape_start_ptr+128;
                 lfs_file_seek(&lfs,&lfs_file,tape_ptr,LFS_SEEK_SET);
             }  
@@ -634,8 +643,18 @@ uint8_t tapein() {
                     bytecount=0;
                 } else {
                 
-                    lfs_file_read(&lfs,&lfs_file,&tapebyte,1);
+                    int res;
+                    res=lfs_file_read(&lfs,&lfs_file,&tapebyte,1);
 //                    tapebyte=mztest[tape_ptr];
+#if 0
+            cursor_x=60;
+            cursor_y=0;
+            unsigned char str[40];
+            sprintf(str,"%04x %02x %d",tape_ptr,tapebyte,res);
+            video_print(str);            
+            sleep_ms(500);                        
+#endif        
+
 
                     tape_ptr++;
 
@@ -715,6 +734,7 @@ uint8_t tapein() {
                 
                     lfs_file_read(&lfs,&lfs_file,&tapebyte,1);
 //                    tapebyte=mztest[tape_ptr];
+
                     tape_ptr++;
 
                     bitcount=0;
@@ -2830,7 +2850,8 @@ static uint8_t mem_read(void *context,uint16_t address)
             }
             if(ioport[0xe8]&0x40) {
 //                if((address>=0xd000)&&(address<0xd800)) {
-                if((address>=0xd000)&&(address<0xd800)) {
+//                if((address>=0xd000)&&(address<0xd800)) {
+                if((address>=0xd000)&&(address<0xe000)) {                    
                     return cvram[address-0xd000];
                 }
             } else {
@@ -2853,7 +2874,8 @@ static uint8_t mem_read(void *context,uint16_t address)
         if(rombank) {
             return mainram[address];
         } else {
-            return mainram[address-0x8000];
+//            return mainram[address-0x8000];
+            return mainram[address&0x7fff];            
         }
 
 //        printf("[!%04x]",address);
@@ -2870,8 +2892,10 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
     uint16_t addr;
     static uint32_t lastclocks;
 
-    if((address<0x0800)&&(rombank)) {
-        mainram[address]=data;
+    if(address<0x0800) {
+        if(rombank) {
+            mainram[address]=data;
+        }
         return;
     }
     if(address<0x8000) {
@@ -2899,6 +2923,7 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
             mainram[address]=data;
             return;
         }
+        return;
     }
     if(ioport[0xe8]&0x80) {
         if(machinetype==0) {  // 2000
@@ -2957,7 +2982,9 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
         mainram[address]=data;
         return;
     } else {
-        mainram[address-0x8000]=data;
+
+//        mainram[address-0x8000]=data;
+        mainram[address&0x7fff]=data;        
         return;
     }
 
@@ -3161,7 +3188,8 @@ static void io_write(void *context, uint16_t address, uint8_t data)
                 if(ioport[0xe2]&8) {
                     printf("[IPL]");
 //                    Z80RESET(&cpu);
-                    z80_instant_reset(&cpu);
+//                    z80_instant_reset(&cpu);
+                    exec_reset=1;
                 }
 
             }
@@ -3171,7 +3199,8 @@ static void io_write(void *context, uint16_t address, uint8_t data)
                 if((ioport[0xe2]&2)==0) {
                     printf("[RAM]");
 //                    Z80RESET(&cpu);  
-                    z80_instant_reset(&cpu);
+//                    z80_instant_reset(&cpu);
+                    exec_reset=1;
                 }
       
             }
@@ -3207,7 +3236,8 @@ static void io_write(void *context, uint16_t address, uint8_t data)
                         printf("[IPL]");
 
 //                        Z80RESET(&cpu);   
-                        z80_instant_reset(&cpu);
+//                        z80_instant_reset(&cpu);
+                        exec_reset=1;
                     }
                 }
 
@@ -3219,7 +3249,8 @@ static void io_write(void *context, uint16_t address, uint8_t data)
                     if((ioport[0xe2]&2)==0) {
                         printf("[RAM]");
 //                        Z80RESET(&cpu);  
-                        z80_instant_reset(&cpu);
+//                        z80_instant_reset(&cpu);
+                        exec_reset=1;
                     }
                 }
 
@@ -3455,7 +3486,8 @@ void main_core1(void) {
     add_repeating_timer_us(63,hsync_handler,NULL  ,&timer);
 
     while(1) { // Wait framebuffer redraw command
-
+        
+        tight_loop_contents();
 
     }
 }
@@ -3577,6 +3609,7 @@ int main() {
 
         if(menumode==0) { // Emulator mode
 
+        exec_reset=0;
         exec_reti=0;
 
         // cursor_x=0;
@@ -3597,6 +3630,10 @@ int main() {
 //        Z80Execute(&cpu);
         z80_run(&cpu,1);
         cpu_clocks++;
+
+        if(exec_reset) {
+            z80_instant_reset(&cpu);
+        }
 
         // Mode 2 Interrupt (MZ-1500)
 
@@ -3758,11 +3795,11 @@ int main() {
             //      sprintf(str,"%04x %ld %x %x %x %x",cpu.PC,cpu_clocks,i8253[0],i8253_counter[0],i8253[2],i8253_counter[2]);
             //      video_print(str);
 
-//             cursor_x=3;
-//              cursor_y=18;
-// //                 sprintf(str,"%04x %02x",cpu.PC,mainram[cpu.PC]);
-//                     sprintf(str,"%04x",Z80_PC(cpu));
-//                  video_print(str);
+//              cursor_x=3;
+//               cursor_y=18;
+//  //                 sprintf(str,"%04x %02x",cpu.PC,mainram[cpu.PC]);
+//                      sprintf(str,"%04x %02x %02x %02x %02x",Z80_PC(cpu),rombank,mainram[0],mainram[1],mainram[2]);
+//                   video_print(str);
 
             if(filelist==0) {
                 draw_files(-1,0);
@@ -3906,10 +3943,12 @@ int main() {
                         menumode=0;
                         menuprint=0;
 
-                        // memset(mainram,0,0x10000);
-                        // memset(vram,0,0x1000);
-                        // memset(ioport,0,0x100);
-                        // memset(memioport,0,0x100);
+                        memset(mainram,0,0x10000);
+                        memset(cvram,0,0x1000);
+                        memset(gvram,0,0xc000);
+                        memset(ioport,0,0x100);
+
+                        ioport[0xe0]=0xff;
                         
                         vrambank=0;
                         rombank=0;

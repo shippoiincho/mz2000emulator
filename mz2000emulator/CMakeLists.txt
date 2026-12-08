@@ -16,10 +16,6 @@ target_sources(mz2000emulator PRIVATE mz2000emulator.c Z80.c hid_app.c vga16_gra
 pico_enable_stdio_usb(mz2000emulator 0)
 pico_enable_stdio_uart(mz2000emulator 1)
 
-set(Z80_SHARED_LIBS                 NO  CACHE BOOL "")
-set(Z80_WITH_Q                      YES CACHE BOOL "")
-set(Z80_WITH_ZILOG_NMOS_LD_A_IR_BUG YES CACHE BOOL "")
-set(Z80_USE_LOCAL_HEADER            YES CACHE BOOL "")
-
+target_compile_definitions(mz2000emulator PRIVATE Z80_STATIC Z80_WITH_LOCAL_HEADER Z80_WITH_Q Z80_WITH_ZILOG_NMOS_LD_A_IR_BUG)
 target_link_libraries(mz2000emulator PRIVATE pico_stdlib hardware_pio hardware_timer hardware_dma hardware_uart hardware_flash pico_multicore hardware_pwm tinyusb_host tinyusb_board)
 pico_add_extra_outputs(mz2000emulator)

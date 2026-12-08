@@ -31,6 +31,10 @@ BML3 や FM-7 エミュレータと同じです
 VGA の RGB 信号には 220~330ohm 程度の抵抗を直列に入れます。
 VGA、Audio の　GND に Pico の　GND を接続してください。
 
+基板が必要な方は、
+[PicoEmu Base Board 3bpp 版](https://github.com/shippoiincho/picoemu3bpp)
+が使用できます。
+
 ---
 # キーボード
 
@@ -55,37 +59,33 @@ LittleFS の扱い方については、
 [こちらの記事を参照](https://shippoiincho.github.io/posts/39/)してください。
 
 ---
-# ROM など
-
-いつものように純正ROM が必要です。
-`mzrom_dummy.h` を `mzrom.h` にコピーしたのち、
-`mzipl` `mzipl0` `mzfont` にそれぞれ、IPL(MZ-2000)、IPL(MZ-80B)、フォントのデータを入れてください。
-
----
 # コンパイル済みバイナリ
 
 `prebuild` ディレクトリの下にコンパイル済みバイナリを置きました。
 
-各 uf2 を、Pico に書き込むのと合わせて、ROM ファイルを Pico に置きます。
+`mz-2000emulator.uf2` を Pico に書き込んだうえで、ROM ファイルを Pico に置きます。
 
 picotool を使う場合は、以下の通りで行けると思います。
 (picotool は pico-sdk に含まれています)
 
 ```
-$ picotool load -v -x ipl.rom   -t bin -o 0x10070000
-$ picotool load -v -x font.rom  -t bin -o 0x10078000
+$ picotool load -v -x ipl.rom   -t bin -o 0x10050000
+$ picotool load -v -x font.rom  -t bin -o 0x10058000
 
 80B のエミュレーションを使う場合は MZ-80B の IPL.ROM も書き込みます
-$ picotool load -v -x ipl.rom   -t bin -o 0x10074000
+$ picotool load -v -x ipl.rom   -t bin -o 0x10054000
 ```
 
+ROM ファイルは含まれていませんので、実機から入手するなどしてください。
+
+注意: (2026-12-08) アドレスが変更になっています
 
 ---
 # 制限事項
 
 - 最初に起動する際に LittleFS のフォーマットで固まることがあります。(リセットでOK)
 - キーボード割り込みが未実装です(使っているソフトって Hu-Basic くらい？)
-- Pico SDK 2.0 ではうまく動かないかもしれません。
+- ~~Pico SDK 2.0 ではうまく動かないかもしれません。~~
 
 ---
 # ライセンスなど
