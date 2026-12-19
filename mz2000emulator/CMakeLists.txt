@@ -11,7 +11,7 @@ pico_generate_pio_header(mz2000emulator ${CMAKE_CURRENT_LIST_DIR}/rgb.pio)
 target_include_directories(mz2000emulator PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
 #target_sources(mz2000emulator PRIVATE mz2000emulator.c z80.c hid_app.c vga16_graphics.c lfs.c lfs_util.c)
-target_sources(mz2000emulator PRIVATE mz2000emulator.c Z80.c hid_app.c vga16_graphics.c lfs.c lfs_util.c)
+target_sources(mz2000emulator PRIVATE mz2000emulator.c Z80.c hid_app.c vga16_graphics.c lfs.c lfs_util.c fdc.c)
 
 pico_enable_stdio_usb(mz2000emulator 0)
 pico_enable_stdio_uart(mz2000emulator 1)

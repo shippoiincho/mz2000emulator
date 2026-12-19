@@ -34,6 +34,8 @@
 
 #include "lfs.h"
 
+#include "fdc.h"
+
 // ROM Data                 at
 // IPL.ROM(2000)     2KiB    0x10050000
 // IPL.ROM(80B)      2KiB    0x10054000
@@ -44,7 +46,7 @@
 
 uint8_t *mzipl    =(uint8_t *)(ROMBASE);
 uint8_t *mzipl0   =(uint8_t *)(ROMBASE+0x4000);
-uint8_t *mzfont   =(uint8_t *)(ROMBASE+0x8000);
+uint8_t *mzfont_rom=(uint8_t *)(ROMBASE+0x8000);
 uint8_t *mzkanji   =(uint8_t *)(ROMBASE+0x10000);
 
 // VGAout configuration
@@ -72,6 +74,8 @@ struct repeating_timer timer,timer2;
 
 // MZ configuration
 
+#define CPULIMIT 254
+
 //static Z80Context cpu;
 static Z80 cpu;
 uint32_t cpu_clocks=0;
@@ -82,21 +86,20 @@ volatile int exec_reset;
 uint32_t cputrace=0;
 
 uint8_t mainram[0x10000];
-//uint8_t cvram[0x800];
 uint8_t cvram[0x1000];
 uint8_t gvram[0xc000];
+uint8_t menuram[0x1000];
 
 uint8_t ioport[0x100];
+uint8_t mzfont[0x800];
 
 uint32_t rombank=0;
 uint32_t vrambank=0;
 uint32_t machinetype=0;
 uint32_t videotype=0;
 
-#ifdef USE_KANJI
 uint32_t kanji_ptr=0;
 uint32_t jisho_ptr=0;
-#endif
 
 uint8_t i8253[3];
 uint8_t i8253_access[3];
@@ -158,7 +161,7 @@ uint32_t lastclocks;
 
 // UI
 
-uint32_t menumode=0;
+volatile uint32_t menumode=0;
 uint32_t menuitem=0;
 
 // USB
@@ -219,75 +222,93 @@ volatile uint32_t save_enabled=0;
 
 unsigned char filename[16];
 unsigned char tape_filename[16];
+unsigned char fd1_filename[16];
+unsigned char fd2_filename[16];
 
-static void draw_framebuffer(uint16_t);
 static inline unsigned char tohex(int);
 static inline unsigned char fromhex(int);
 static inline void video_print(uint8_t *);
 
-// Virtual H-Sync for emulation
-bool __not_in_flash_func(hsync_handler)(struct repeating_timer *t) {
 
-    if(scanline%262==0) {
+uint32_t renderbuffer[81];  // 80x4
+uint32_t gvrenderbuffer[81];  
+uint32_t maskbuffer[81];
+volatile uint32_t video_framecount=0;
+
+void __not_in_flash_func(draw_framebuffer_menu)(uint32_t line);
+void __not_in_flash_func(draw_framebuffer_80)(uint32_t line);   // MZ-80B
+void __not_in_flash_func(draw_framebuffer_20)(uint32_t line);   // MZ-2000 Green
+void __not_in_flash_func(draw_framebuffer_22)(uint32_t line);   // MZ-2000 Color
+
+#define BASEPOS -2
+
+void __not_in_flash_func(hsync_handler)(void) {
+
+    pio_interrupt_clear(pio0, 0);
+
+    if((scanline!=0)&&(gpio_get(1)==0)) { // VSYNC
+        scanline=0;
         video_vsync=1;
+        video_framecount++;
+    } else {
+        scanline++;
     }
 
-    scanline++;
+    if((scanline%2)==0) {
+        video_hsync=1;
 
-    video_hsync=1;
+        if((scanline>=(73+BASEPOS))&&(scanline<=(472+BASEPOS))) {        
+//        if((scanline>=73)&&(scanline<=472)) {
+//        if((scanline>=81)&&(scanline<=464)) {
 
-    // // Tempo 555 32Hz
-
-    // if((scanline%246)==0) {
-    //     if(tempo_timer) {
-    //         tempo_timer=0;
-    //     } else {
-    //         tempo_timer=1;
-    //     }
-    // }
-
-    // // cursor 555 1.5Hz
-
-    // if((scanline%5249)==0) {
-    //     if(cursor_timer) {
-    //         cursor_timer=0;
-    //     } else {
-    //         cursor_timer=1;
-    //     }
-    // }
-
-    // run i8253 
-    // channel 0 31.25kHz
-
-    if((i8253_access[0]<2)&&(i8253_preload[0]!=0)) {
-        if(i8253_counter[0]>2) {
-            i8253_counter[0]-=2;
-        } else {
-            i8253_counter[0]=i8253_preload[0];
-
-        if((i8253_access[1]<2)&&(i8253_preload[1]!=0)) {
-            if(i8253_counter[1]>1) {
-                i8253_counter[1]--;
+            if(menumode) {
+                draw_framebuffer_menu((scanline-(73+BASEPOS))/2);
+                memcpy(vga_data_array +320*(((scanline-(73+BASEPOS))/2)%4),renderbuffer,320);    
+            } else {
+                if(machinetype==0) {
+                    if(videotype==0) {
+                        draw_framebuffer_22((scanline-(73+BASEPOS))/2);
                     } else {
-                i8253_counter[1]=i8253_preload[1];
-                if((i8253_access[2]<2)&&(i8253_preload[2]!=0)){
-                    if(i8253_pending[2]) {
-                        i8253_pending[2]=0;
-                    } else {
-                        if (i8253_counter[2]>1) {
-                           i8253_counter[2]--;
-                        } else {
-                            i8253_counter[2]=i8253_preload[2];
-                        }
+                        draw_framebuffer_20((scanline-(73+BASEPOS))/2);
                     }
+                } else {
+                    draw_framebuffer_80((scanline-(73+BASEPOS))/2);
                 }
+                memcpy(vga_data_array +320*(((scanline-(73+BASEPOS))/2)%4),renderbuffer,320);
             }
         }
 
+        if((i8253_access[0]<2)&&(i8253_preload[0]!=0)) {
+            if(i8253_counter[0]>2) {
+                i8253_counter[0]-=2;
+            } else {
+                i8253_counter[0]=i8253_preload[0];
+
+                if((i8253_access[1]<2)&&(i8253_preload[1]!=0)) {
+                    if(i8253_counter[1]>1) {
+                        i8253_counter[1]--;
+                            } else {
+                        i8253_counter[1]=i8253_preload[1];
+                        if((i8253_access[2]<2)&&(i8253_preload[2]!=0)){
+                            if(i8253_pending[2]) {
+                                i8253_pending[2]=0;
+                            } else {
+                                if (i8253_counter[2]>1) {
+                                i8253_counter[2]--;
+                                } else {
+                                    i8253_counter[2]=i8253_preload[2];
+                                }
+                            }
+                        }
+                    }
+                }
+
+            }
         }
+
     }
 
-    return true;
+    return;
 
 }
 
@@ -625,9 +646,9 @@ uint8_t tapein() {
                 bitcount=8;
                 bytecount=0;
                 checksum=0;
-// TEST
-                lfs_file_seek(&lfs,&lfs_file,-2,LFS_SEEK_END);
-                lfs_file_read(&lfs,&lfs_file,&tapebyte,1);
+// Workaround for IPL Read
+//                lfs_file_seek(&lfs,&lfs_file,-2,LFS_SEEK_END);
+//                lfs_file_read(&lfs,&lfs_file,&tapebyte,1);
 
                 tape_ptr=tape_start_ptr+128;
                 lfs_file_seek(&lfs,&lfs_file,tape_ptr,LFS_SEEK_SET);
@@ -1276,13 +1297,13 @@ uint8_t qd_read() {
 #endif
 
 static inline void video_cls() {
-    memset(vga_data_array, 0x0, (640*400/2));
+        memset(menuram,0,0x800);
 }
 
 static inline void video_scroll() {
 
-    memmove(vga_data_array, vga_data_array + VGA_PIXELS_X/2*16, (640*384/2));
-    memset(vga_data_array + (640*384/2), 0, VGA_PIXELS_X/2*16);
+//    memmove(vga_data_array, vga_data_array + VGA_PIXELS_X*10, (VGA_PIXELS_X*(VGA_PIXELS_X-10)));
+//    memset(vga_data_array + (VGA_CHARS_X*(VGA_PIXELS_X-10)), 0, VGA_PIXELS_X*10);
 
 }
 
@@ -1290,38 +1311,15 @@ static inline void video_print(uint8_t *string) {
 
     int len;
     uint8_t fdata;
+    uint32_t vramindex;
 
     len = strlen(string);
 
     for (int i = 0; i < len; i++) {
 
-        for(int slice=0;slice<16;slice++) {
-
-            uint8_t ch=string[i];
-
-            fdata=mzfont[ch*8+(slice>>1)];
-
-            uint32_t vramindex=cursor_x*4+VGA_PIXELS_X*(cursor_y*16+slice)/2;
-
-            for(int slice_x=0;slice_x<4;slice_x++){
-
-                if(fdata&0x40) {
-                    vga_data_array[vramindex+slice_x]=(fbcolor&7)<<4;
-                } else {
-                    vga_data_array[vramindex+slice_x]=fbcolor&0x70;  
-                }
-
-                  if(fdata&0x80) {
-                    vga_data_array[vramindex+slice_x]+=fbcolor&7;
-                } else {
-                    vga_data_array[vramindex+slice_x]+=(fbcolor&0x70)>>4;  
-                }              
-
-                fdata<<=2;
-
-            }
-
-        }
+        uint8_t ch=string[i];
+        menuram[cursor_x+cursor_y*VGA_CHARS_X]=ch;
+        menuram[cursor_x+cursor_y*VGA_CHARS_X+0x800]=fbcolor;
 
         cursor_x++;
         if (cursor_x >= VGA_CHARS_X) {
@@ -1342,14 +1340,14 @@ void draw_menu(void) {
     cursor_y=5;
     fbcolor=7;
         video_print("+--------------------------------------+");
-    for(int i=6;i<19;i++) {
+    for(int i=6;i<21;i++) {
         cursor_x=2;
         cursor_y=i;
         video_print("|                                      |");
     }
 
     cursor_x=2;
-    cursor_y=19;
+    cursor_y=21;
     fbcolor=7;
 
     video_print("+--------------------------------------+");
@@ -1565,471 +1563,41 @@ int enter_filename() {
 
 }
 
-// MZ-80B mode
-// charactor redraw
-static void draw_framebuffer80(uint16_t addr) {
+// MENU mode
+// output to render buffer
+void __not_in_flash_func(draw_framebuffer_menu)(uint32_t line) {
 
-    uint32_t slice_x,slice_y;
-    uint16_t offset,gvaddr;
-    uint32_t vramindex;
-    uint32_t ch,color,bgcolor,bitdata;
-    uint32_t bitdataw,bitmaskw;
-    
-    uint32_t graphw;
+    uint32_t scany,scanyy;
+    uint32_t fontw1,fontw2;
+    uint16_t attribute,vramaddr,ch;
+    uint8_t screenwidth,scanx,bgcolor,fontdata,fgcolor;
 
-    addr&=0x7ff;
-    ch=cvram[addr];
-    color=ioport[0xf5]&7;
-    bgcolor=ioport[0xf4]&7;
+    scany=line/8;
+    scanyy=line%8;
 
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
+    vramaddr=scany*VGA_CHARS_X;
 
-    if(ioport[0xe8]&0x20) { // 80 chars
+    // check cursor position
 
-        if(addr>2000) return;
+    for(int i=0;i<VGA_CHARS_X;i++) {
 
-        slice_x=addr%80;
-        slice_y=addr/80;
+        attribute=menuram[vramaddr+0x800];
+        ch=menuram[vramaddr++];
 
-        for(int slice_yy=0;slice_yy<8;slice_yy++) {
+        bgcolor=(attribute&0xf0)>>4;
+        fgcolor=attribute&0xf;
 
-            gvaddr=slice_x/2+(slice_y*8+slice_yy)*40;
-
-            bitdata=mzfont[ch*8+slice_yy];
-            bitdataw=bitexpand80[bitdata*2];
-            bitmaskw=bitexpand80[bitdata*2+1];
-
-            graphw=0;
-
-            if(slice_x%2) {
-                if(ioport[0xf4]&2) {
-                    graphw|=bitexpandg2[gvram[gvaddr]*4+1];
-                } 
-                if(ioport[0xf4]&4) {
-                    graphw|=bitexpandg2[gvram[gvaddr+0x2000]*4+1];
-                } 
-            } else {
-                if(ioport[0xf4]&2) {
-                    graphw|=bitexpandg2[gvram[gvaddr]*4];
-                } 
-                if(ioport[0xf4]&4) {
-                    graphw|=bitexpandg2[gvram[gvaddr+0x2000]*4];
-                } 
-            }
-
-            vramindex=slice_x+(slice_y*16+slice_yy*2)*80;
-
-            bitdataw|=graphw;
-
-            if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-                bitdataw*=15;
-                bitdataw=~bitdataw;
-                bitdataw&=0x44444444;
-            } else {
-                bitdataw*=4;
-            }   
+        fontdata=mzfont[ch*8+scanyy];
             
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-        }
-
-    } else {  // 40 chars
-
-        if(addr>1000) return;
-
-        slice_x=addr%40;
-        slice_y=addr/40;
-
-        for(int slice_yy=0;slice_yy<8;slice_yy++) {
-
-            gvaddr=slice_x+(slice_y*8+slice_yy)*40;
-
-            bitdata=mzfont[ch*8+slice_yy];
-            bitdataw=bitexpand40[bitdata*4+1];
-            bitmaskw=bitexpand40[bitdata*4+3];
-
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
-
-            graphw=0;
-
-            if(ioport[0xf4]&2) {
-                graphw|=bitexpandg2[gvram[gvaddr]*4];
-            } 
-            if(ioport[0xf4]&4) {
-                graphw|=bitexpandg2[gvram[gvaddr+0x2000]*4];
-            }
-
-            bitdataw|=graphw;
-
-            if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-                bitdataw*=15;
-                bitdataw=~bitdataw;
-                bitdataw&=0x44444444;
-            } else {
-                bitdataw*=4;
-            }   
-
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-            bitdataw=bitexpand40[bitdata*4];
-            bitmaskw=bitexpand40[bitdata*4+2];
-
-            graphw=0;
-
-            if(ioport[0xf4]&2) {
-                graphw|=bitexpandg2[gvram[gvaddr]*4+1];
-            } 
-            if(ioport[0xf4]&4) {
-                graphw|=bitexpandg2[gvram[gvaddr+0x2000]*4+1];
-            }
-
-            bitdataw|=graphw;
-
-            if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-                bitdataw*=15;
-                bitdataw=~bitdataw;
-                bitdataw&=0x44444444;
-            } else {
-                bitdataw*=4;
-            }   
-
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+1+VGA_PIXELS_X/8) =  bitdataw;
-
-        }
-    }
-}
-
-// MZ-2000 mode
-// charactor redraw
-static void draw_framebuffer20(uint16_t addr) {
-
-    uint32_t slice_x,slice_y;
-    uint16_t offset,gvaddr;
-    uint32_t vramindex;
-    uint32_t ch,color,bgcolor,bitdata;
-    uint32_t bitdataw,bitmaskw;
-    
-    uint32_t graphw;
-
-    addr&=0x7ff;
-    ch=cvram[addr];
-    color=ioport[0xf5]&7;
-    bgcolor=ioport[0xf4]&7;
-
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
-
-    if(ioport[0xe8]&0x20) { // 80 chars
-
-        if(addr>2000) return;
-
-        slice_x=addr%80;
-        slice_y=addr/80;
-
-        for(int slice_yy=0;slice_yy<8;slice_yy++) {
-
-            gvaddr=slice_x+(slice_y*8+slice_yy)*80;
-
-            bitdata=mzfont[ch*8+slice_yy];
-            bitdataw=bitexpand80[bitdata*2];
-            bitmaskw=bitexpand80[bitdata*2+1];
-
-            graphw=0;
-
-            if(ioport[0xf6]&1) {
-                graphw|=bitexpandg[gvram[gvaddr]*2];
-            } 
-            if(ioport[0xf6]&2) {
-                graphw|=bitexpandg[gvram[gvaddr+0x4000]*2];
-            } 
-            if(ioport[0xf6]&4) {
-                graphw|=bitexpandg[gvram[gvaddr+0x8000]*2];               
-            } 
-            vramindex=slice_x+(slice_y*16+slice_yy*2)*80;
-
-            bitdataw|=graphw;
-
-            if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-                bitdataw*=15;
-                bitdataw=~bitdataw;
-                bitdataw&=0x44444444;
-            } else {
-                bitdataw*=4;
-            }   
-            
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-        }
-
-    } else {  // 40 chars
-
-        if(addr>1000) return;
-
-        slice_x=addr%40;
-        slice_y=addr/40;
-
-        for(int slice_yy=0;slice_yy<8;slice_yy++) {
-
-            gvaddr=slice_x*2+(slice_y*8+slice_yy)*80;
-
-            bitdata=mzfont[ch*8+slice_yy];
-            bitdataw=bitexpand40[bitdata*4+1];
-            bitmaskw=bitexpand40[bitdata*4+3];
-
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
-
-            graphw=0;
-
-            if(ioport[0xf6]&1) {
-                graphw|=bitexpandg[gvram[gvaddr]*2];
-            }
-            if(ioport[0xf6]&2) {
-                graphw|=bitexpandg[gvram[gvaddr+0x4000]*2];
-            }
-            if(ioport[0xf6]&4) {
-                graphw|=bitexpandg[gvram[gvaddr+0x8000]*2];
-            }
-
-            bitdataw|=graphw;
-
-            if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-                bitdataw*=15;
-                bitdataw=~bitdataw;
-                bitdataw&=0x44444444;
-            } else {
-                bitdataw*=4;
-            }   
-
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-            bitdataw=bitexpand40[bitdata*4];
-            bitmaskw=bitexpand40[bitdata*4+2];
-
-            graphw=0;
-
-            if(ioport[0xf6]&1) {
-                graphw|=bitexpandg[gvram[gvaddr+1]*2];
-            }
-            if(ioport[0xf6]&2) {
-                graphw|=bitexpandg[gvram[gvaddr+0x4000+1]*2];
-            }
-            if(ioport[0xf6]&4) {
-                graphw|=bitexpandg[gvram[gvaddr+0x8000+1]*2];
-            }
-
-            bitdataw|=graphw;
-
-            if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-                bitdataw*=15;
-                bitdataw=~bitdataw;
-                bitdataw&=0x44444444;
-            } else {
-                bitdataw*=4;
-            }   
-
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+1+VGA_PIXELS_X/8) =  bitdataw;
-
-        }
+        fontw1=bitexpand80[fontdata*2]*fgcolor+bitexpand80[fontdata*2+1]*bgcolor;
+        renderbuffer[i]=fontw1;
 
     }
-
-}
-
-// MZ-2200 mode
-// charactor redraw
-static void draw_framebuffer22(uint16_t addr) {
-
-    uint32_t slice_x,slice_y;
-    uint16_t offset,gvaddr;
-    uint32_t vramindex;
-    uint32_t ch,color,bgcolor,bitdata;
-    uint32_t bitdataw,bitmaskw;
-    
-    uint32_t graphbw,graphrw,graphgw,graphmaskw,graphw,mixmaskw;
-
-    addr&=0x7ff;
-    ch=cvram[addr];
-    color=ioport[0xf5]&7;
-    bgcolor=ioport[0xf4]&7;
-
-    if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-        return;
-    }    
-//    printf("[%04x:%02x]",addr,ch);
-
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
-
-    if(ioport[0xe8]&0x20) { // 80 chars
-
-        if(addr>2000) return;
-
-        slice_x=addr%80;
-        slice_y=addr/80;
-
-        for(int slice_yy=0;slice_yy<8;slice_yy++) {
-
-            gvaddr=slice_x+(slice_y*8+slice_yy)*80;
-
-            bitdata=mzfont[ch*8+slice_yy];
-            bitdataw=bitexpand80[bitdata*2];
-            bitmaskw=bitexpand80[bitdata*2+1];
-
-            graphmaskw=0x11111111;
-
-            if(ioport[0xf6]&1) {
-                graphbw=bitexpandg[gvram[gvaddr]*2];
-                graphmaskw=bitexpandg[gvram[gvaddr]*2+1];
-            } else {
-                graphbw=0;
-                graphmaskw=0x11111111;
-            }
-            if(ioport[0xf6]&2) {
-                graphrw=bitexpandg[gvram[gvaddr+0x4000]*2];
-                graphmaskw&=bitexpandg[gvram[gvaddr+0x4000]*2+1];
-            } else {
-                graphrw=0;
-            }
-            if(ioport[0xf6]&4) {
-                graphgw=bitexpandg[gvram[gvaddr+0x8000]*2];
-                graphmaskw&=bitexpandg[gvram[gvaddr+0x8000]*2+1];
-            } else {
-                graphgw=0;
-            }
-
-            vramindex=slice_x+(slice_y*16+slice_yy*2)*80;
-
-            graphw = graphbw + graphrw * 2 + graphgw * 4;
-            mixmaskw = bitmaskw & graphmaskw;
-
-            if(ioport[0xf5]&8) {
-
-                graphmaskw*=15;
-                bitdataw = ((bitdataw * color) & graphmaskw) +graphw  + mixmaskw*bgcolor;
-            
-            } else {
-
-                bitmaskw*=15;
-                bitdataw = bitdataw * color + (graphw & bitmaskw) + mixmaskw*bgcolor;
-            
-            }
-
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-        }
-
-    } else {  // 40 chars
-
-        if(addr>1000) return;
-
-        slice_x=addr%40;
-        slice_y=addr/40;
-
-        for(int slice_yy=0;slice_yy<8;slice_yy++) {
-
-            gvaddr=slice_x*2+(slice_y*8+slice_yy)*80;
-
-            bitdata=mzfont[ch*8+slice_yy];
-            bitdataw=bitexpand40[bitdata*4+1];
-            bitmaskw=bitexpand40[bitdata*4+3];
-
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
-
-            graphmaskw=0x11111111;
-
-            if(ioport[0xf6]&1) {
-                graphbw=bitexpandg[gvram[gvaddr]*2];
-                graphmaskw=bitexpandg[gvram[gvaddr]*2+1];
-            } else {
-                graphbw=0;
-                graphmaskw=0x11111111;
-            }
-            if(ioport[0xf6]&2) {
-                graphrw=bitexpandg[gvram[gvaddr+0x4000]*2];
-                graphmaskw&=bitexpandg[gvram[gvaddr+0x4000]*2+1];
-            } else {
-                graphrw=0;
-            }
-            if(ioport[0xf6]&4) {
-                graphgw=bitexpandg[gvram[gvaddr+0x8000]*2];
-                graphmaskw&=bitexpandg[gvram[gvaddr+0x8000]*2+1];
-            } else {
-                graphgw=0;
-            }
-
-            graphw = graphbw + graphrw * 2 + graphgw * 4;
-            mixmaskw = bitmaskw & graphmaskw;
-
-            if(ioport[0xf5]&8) {
-
-                graphmaskw*=15;
-                bitdataw = ((bitdataw * color) & graphmaskw) +graphw  + mixmaskw*bgcolor;
-            
-            } else {
-
-                bitmaskw*=15;
-                bitdataw = bitdataw * color + (graphw & bitmaskw) + mixmaskw*bgcolor;
-            
-            }
-
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-            bitdataw=bitexpand40[bitdata*4];
-            bitmaskw=bitexpand40[bitdata*4+2];
-
-            if(ioport[0xf6]&1) {
-                graphbw=bitexpandg[gvram[gvaddr+1]*2];
-                graphmaskw=bitexpandg[gvram[gvaddr+1]*2+1];
-            } else {
-                graphbw=0;
-                graphmaskw=0x11111111;
-            }
-            if(ioport[0xf6]&2) {
-                graphrw=bitexpandg[gvram[gvaddr+0x4000+1]*2];
-                graphmaskw&=bitexpandg[gvram[gvaddr+0x4000+1]*2+1];
-            } else {
-                graphrw=0;
-            }
-            if(ioport[0xf6]&4) {
-                graphgw=bitexpandg[gvram[gvaddr+0x8000+1]*2];
-                graphmaskw&=bitexpandg[gvram[gvaddr+0x8000+1]*2+1];
-            } else {
-                graphgw=0;
-            }
-
-            graphw = graphbw + graphrw * 2 + graphgw * 4;
-            mixmaskw = bitmaskw & graphmaskw;
-
-            if(ioport[0xf5]&8) {
-
-                graphmaskw*=15;
-                bitdataw = ((bitdataw * color) & graphmaskw) +graphw  + mixmaskw*bgcolor;
-            
-            } else {
-
-                bitmaskw*=15;
-                bitdataw = bitdataw * color + (graphw & bitmaskw) + mixmaskw*bgcolor;
-            
-            }
-
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+1+VGA_PIXELS_X/8) =  bitdataw;
-
-        }
-
-    }
-
 }
 
 // MZ-80B mode
 // graphic redraw
-static void draw_framebuffer_gv80(uint16_t addr) {
+void __not_in_flash_func(draw_framebuffer_80)(uint32_t line) {
 
     uint32_t slice_x,slice_y;
     uint16_t offset,gvaddr;
@@ -2039,24 +1607,17 @@ static void draw_framebuffer_gv80(uint16_t addr) {
     
     uint32_t graphw;
 
-    gvaddr=addr&0x1fff;
+    gvaddr=line*40;   
 
     color=ioport[0xf5]&7;
     bgcolor=ioport[0xf4]&7;
 
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
-
-    if(gvaddr>0x1f40) {
-        return;
-    }
-
     if(ioport[0xe8]&0x20) { // 80 chars
 
-        slice_x=gvaddr%40;
-        slice_y=gvaddr/40;
+        uint32_t slice_yy=line%8;
+        slice_y=line/8;
 
-        uint32_t slice_yy=slice_y%8;
-        slice_y=slice_y/8;
+        for(slice_x=0;slice_x<40;slice_x++) {
 
 //        for(int slice_yy=0;slice_yy<8;slice_yy++) {
 
@@ -2077,8 +1638,6 @@ static void draw_framebuffer_gv80(uint16_t addr) {
                 graphw|=bitexpandg2[gvram[gvaddr+0x2000]*4];
             } 
             
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
-
             bitdataw|=graphw;
 
             if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
@@ -2089,8 +1648,7 @@ static void draw_framebuffer_gv80(uint16_t addr) {
                 bitdataw*=4;
             }   
             
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2]=bitdataw;
 
             ch=cvram[slice_x*2+slice_y*80+1];
 
@@ -2117,20 +1675,20 @@ static void draw_framebuffer_gv80(uint16_t addr) {
                 bitdataw*=4;
             }   
             
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8+1) =  bitdataw;
-//        }
+            renderbuffer[slice_x*2+1]=bitdataw;
+
+            gvaddr++;
+
+        }
 
     } else {  // 40 chars
 
-        slice_x=gvaddr%40;
-        slice_y=gvaddr/40;
+        uint32_t slice_yy=line%8;
+        slice_y=line/8;
 
-        uint32_t slice_yy=slice_y%8;
-        slice_y=slice_y/8;
-
+        for(slice_x=0;slice_x<40;slice_x++) {
         
-        ch=cvram[slice_x+slice_y*40];
+            ch=cvram[slice_x+slice_y*40];
 
  //       for(int slice_yy=0;slice_yy<8;slice_yy++) {
 
@@ -2139,8 +1697,6 @@ static void draw_framebuffer_gv80(uint16_t addr) {
             bitdata=mzfont[ch*8+slice_yy];
             bitdataw=bitexpand40[bitdata*4+1];
             bitmaskw=bitexpand40[bitdata*4+3];
-
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
 
             graphw=0;
 
@@ -2161,8 +1717,7 @@ static void draw_framebuffer_gv80(uint16_t addr) {
                 bitdataw*=4;
             }   
 
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2]=bitdataw;
 
             bitdataw=bitexpand40[bitdata*4];
             bitmaskw=bitexpand40[bitdata*4+2];
@@ -2186,16 +1741,16 @@ static void draw_framebuffer_gv80(uint16_t addr) {
                 bitdataw*=4;
             }   
 
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+1+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2+1]=bitdataw;
+            gvaddr++;
 
-//        }
+        }
     }
 }
 
 // MZ-2000 
 // graphic draw
-static void draw_framebuffer_gv20(uint16_t addr) {
+void __not_in_flash_func(draw_framebuffer_20)(uint32_t line) {
 
     uint32_t slice_x,slice_y;
     uint16_t offset,gvaddr,cvaddr;
@@ -2205,30 +1760,19 @@ static void draw_framebuffer_gv20(uint16_t addr) {
     
     uint32_t graphbw,graphrw,graphgw,graphmaskw,graphw,mixmaskw;
 
-    gvaddr=addr&0x3fff;
+    gvaddr=line*80;    
 
     color=ioport[0xf5]&7;
     bgcolor=ioport[0xf4]&7;
 
-    // if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
-    //     return;
-    // }    
-
-    if(gvaddr>=0x3e80) {  // out of screen
-           return;
-    }
-
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
-
     if(ioport[0xe8]&0x20) { // 80 chars
 
-        slice_x=gvaddr%80;
-        slice_y=gvaddr/80;
+        uint32_t slice_yy=line%8;
+        slice_y=line/8;
 
-        uint32_t slice_yy=slice_y%8;
-        slice_y=slice_y/8;
+        for(slice_x=0;slice_x<80;slice_x++) {
 
-        ch=cvram[slice_x+slice_y*80];
+            ch=cvram[slice_x+slice_y*80];
 
         // for(int slice_yy=0;slice_yy<8;slice_yy++) {
         //     gvaddr=slice_x+(slice_y*8+slice_yy)*80;
@@ -2260,25 +1804,20 @@ static void draw_framebuffer_gv20(uint16_t addr) {
                 bitdataw*=4;
             }   
 
-            vramindex=slice_x+(slice_y*16+slice_yy*2)*80;
+            renderbuffer[slice_x]=bitdataw;
+            
+            gvaddr++;
 
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
-
-        // }
+        }
 
     } else {  // 40 chars
 
-        gvaddr&=0x3ffe;
+        uint32_t slice_yy=line%8;
+        slice_y=line/8;
 
-        slice_x=gvaddr%80;
-        slice_y=gvaddr/80;
+        for(slice_x=0;slice_x<40;slice_x++) {
 
-        uint32_t slice_yy=slice_y%8;
-        slice_y=slice_y/8;
-        slice_x=slice_x/2;
-
-        ch=cvram[slice_x+slice_y*40];
+            ch=cvram[slice_x+slice_y*40];
 
     // printf("[%04x,%d,%d]",gvaddr,slice_x,slice_y);
 
@@ -2289,9 +1828,6 @@ static void draw_framebuffer_gv20(uint16_t addr) {
             bitdata=mzfont[ch*8+slice_yy];
             bitdataw=bitexpand40[bitdata*4+1];
             bitmaskw=bitexpand40[bitdata*4+3];
-
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
-
 
             graphw=0;
 
@@ -2315,8 +1851,7 @@ static void draw_framebuffer_gv20(uint16_t addr) {
                 bitdataw*=4;
             }   
 
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2]=bitdataw;
 
             bitdataw=bitexpand40[bitdata*4];
             bitmaskw=bitexpand40[bitdata*4+2];
@@ -2343,10 +1878,11 @@ static void draw_framebuffer_gv20(uint16_t addr) {
                 bitdataw*=4;
             }  
 
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+1+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2+1]=bitdataw;
 
-        // }
+            gvaddr+=2;
+
+        }
 
     }
 
@@ -2354,7 +1890,7 @@ static void draw_framebuffer_gv20(uint16_t addr) {
 
 // MZ-2200 
 // graphic draw
-static void draw_framebuffer_gv22(uint16_t addr) {
+void __not_in_flash_func(draw_framebuffer_22)(uint32_t line) {
 
     uint32_t slice_x,slice_y;
     uint16_t offset,gvaddr,cvaddr;
@@ -2364,30 +1900,24 @@ static void draw_framebuffer_gv22(uint16_t addr) {
     
     uint32_t graphbw,graphrw,graphgw,graphmaskw,graphw,mixmaskw;
 
-    gvaddr=addr&0x3fff;
+    gvaddr=line*80;
 
     color=ioport[0xf5]&7;
     bgcolor=ioport[0xf4]&7;
 
     if((ioport[0xe0]&0x10)==0) {  // BW Reverse mode 
+        memset(renderbuffer,0,0x80);
         return;
     }    
 
-    if(gvaddr>=0x3e80) {  // out of screen
-           return;
-    }
-
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
-
     if(ioport[0xe8]&0x20) { // 80 chars
 
-        slice_x=gvaddr%80;
-        slice_y=gvaddr/80;
+        uint32_t slice_yy=line%8;
+        slice_y=line/8;
 
-        uint32_t slice_yy=slice_y%8;
-        slice_y=slice_y/8;
+        for(slice_x=0;slice_x<80;slice_x++) {
 
-        ch=cvram[slice_x+slice_y*80];
+            ch=cvram[slice_x+slice_y*80];
 
         // for(int slice_yy=0;slice_yy<8;slice_yy++) {
         //     gvaddr=slice_x+(slice_y*8+slice_yy)*80;
@@ -2418,8 +1948,6 @@ static void draw_framebuffer_gv22(uint16_t addr) {
                 graphgw=0;
             }
 
-            vramindex=slice_x+(slice_y*16+slice_yy*2)*80;
-
             graphw = graphbw + graphrw * 2 + graphgw * 4;
             mixmaskw = bitmaskw & graphmaskw;
 
@@ -2435,23 +1963,20 @@ static void draw_framebuffer_gv22(uint16_t addr) {
             
             }
 
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x]= bitdataw;
 
-        // }
+            gvaddr++;
+
+        }
 
     } else {  // 40 chars
 
-        gvaddr&=0x3ffe;
+        uint32_t slice_yy=line%8;
+        slice_y=line/8;
 
-        slice_x=gvaddr%80;
-        slice_y=gvaddr/80;
+        for(slice_x=0;slice_x<40;slice_x++) {
 
-        uint32_t slice_yy=slice_y%8;
-        slice_y=slice_y/8;
-        slice_x=slice_x/2;
-
-        ch=cvram[slice_x+slice_y*40];
+            ch=cvram[slice_x+slice_y*40];
 
     // printf("[%04x,%d,%d]",gvaddr,slice_x,slice_y);
 
@@ -2462,8 +1987,6 @@ static void draw_framebuffer_gv22(uint16_t addr) {
             bitdata=mzfont[ch*8+slice_yy];
             bitdataw=bitexpand40[bitdata*4+1];
             bitmaskw=bitexpand40[bitdata*4+3];
-
-            vramindex=slice_x*2+(slice_y*16+slice_yy*2)*80;
 
             graphmaskw=0x11111111;
 
@@ -2502,8 +2025,7 @@ static void draw_framebuffer_gv22(uint16_t addr) {
             
             }
 
-            *(vramptr+vramindex) = bitdataw;
-            *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2]=bitdataw;
 
             bitdataw=bitexpand40[bitdata*4];
             bitmaskw=bitexpand40[bitdata*4+2];
@@ -2543,58 +2065,12 @@ static void draw_framebuffer_gv22(uint16_t addr) {
             
             }
 
-            *(vramptr+vramindex+1) = bitdataw;
-            *(vramptr+vramindex+1+VGA_PIXELS_X/8) =  bitdataw;
+            renderbuffer[slice_x*2+1]=bitdataw;
 
-        // }
+            gvaddr+=2;
 
-    }
-
-}
-
-static void draw_framebuffer(uint16_t addr) {
-
-    if(machinetype==0) {
-        if(videotype==0) {
-            draw_framebuffer22(addr);
-        } else {
-            draw_framebuffer20(addr);
         }
-    } else {
-        draw_framebuffer80(addr);
-    }
 
-}
-
-static void draw_framebuffer_gv(uint16_t addr) {
-
-    if(machinetype==0) {
-        if(videotype==0) {
-            draw_framebuffer_gv22(addr);
-        } else {
-            draw_framebuffer_gv20(addr);
-        }
-    } else {
-        draw_framebuffer_gv80(addr);
-    }
-
-}
-
-static inline void redraw(){
-
-    if((machinetype==0)&&(videotype==0)&&((ioport[0xe0]&0x10)==0)) {
-        video_cls();
-        return;
-    }
-
-    if(ioport[0xe8]&0x20) {
-        for(int i=0xd000;i<0xd7d0;i++) {
-            draw_framebuffer(i);
-        }
-    } else {
-        for(int i=0xd000;i<0xd3e8;i++) {
-            draw_framebuffer(i);
-        }        
     }
 
 }
@@ -2874,7 +2350,7 @@ static uint8_t mem_read(void *context,uint16_t address)
         if(rombank) {
             return mainram[address];
         } else {
-//            return mainram[address-0x8000];
+            //            return mainram[address-0x8000];
             return mainram[address&0x7fff];            
         }
 
@@ -2904,17 +2380,14 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
                 if((ioport[0xe8]&0x40)) {
                     if((address>=0x5000)&&(address<0x5800)) {
                         cvram[address-0x5000]=data;
-                        draw_framebuffer(address);
                         return;
                     }
                     if(address>=0x6000) {
                         if(ioport[0xf4]&1) {
                             gvram[address-0x6000+0x2000]=data;
-                            if(ioport[0xf4]&4) draw_framebuffer_gv(address);
                             return;
                         } else {
                             gvram[address-0x6000]=data;
-                            if(ioport[0xf4]&2) draw_framebuffer_gv(address);
                             return;
                         }
                     }
@@ -2931,7 +2404,6 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
 //                if((address>=0xd000)&&(address<0xd800)) {
                 if((address>=0xd000)&&(address<0xe000)) {
                     cvram[address-0xd000]=data;
-                    draw_framebuffer(address);
                     return;
                 }
 
@@ -2941,15 +2413,12 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
                     switch(ioport[0xf7]&3) {
                         case 1:
                             gvram[address-0xc000]=data;
-                            if(ioport[0xf6]&1) draw_framebuffer_gv(address);
                             return;
                         case 2:
                             gvram[address-0xc000+0x4000]=data;
-                            if(ioport[0xf6]&2) draw_framebuffer_gv(address);
                             return;
                         case 3:
                             gvram[address-0xc000+0x8000]=data;
-                            if(ioport[0xf6]%4) draw_framebuffer_gv(address);
                             return;
                         default:
                             return;
@@ -2960,17 +2429,14 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
             if((ioport[0xe8]&0x40)==0) {
                 if((address>=0xd000)&&(address<0xd800)) {
                     cvram[address-0xd000]=data;
-                    draw_framebuffer(address);
                     return;
                 }
                 if(address>=0xe000) {
                     if(ioport[0xf4]&1) {
                         gvram[address-0xe000+0x2000]=data;
-                        if(ioport[0xf4]&4) draw_framebuffer_gv(address);
                         return;
                     } else {
                         gvram[address-0xe000]=data;
-                        if(ioport[0xf4]&2) draw_framebuffer_gv(address);
                         return;
                     }
                 }
@@ -2982,7 +2448,6 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
         mainram[address]=data;
         return;
     } else {
-
 //        mainram[address-0x8000]=data;
         mainram[address&0x7fff]=data;        
         return;
@@ -3087,38 +2552,36 @@ static uint8_t io_read(void *context, uint16_t address)
 //                return 0;
             }
 
-#ifdef USE_KANJI
-        case 0xb9:
+                // MZ-1R13
+		case 0xb8:
+			return mzkanji[kanji_ptr<<1];
 
-        if(ioport[0xb8]&0x80) { // KANJI ROM
-            b=mzkanji[kanji_ptr++];
-        } else {  // JISHO ROM
-            kanji_addr=(jisho_ptr++)|(ioport[0xb8]&3)<<16;
-            b=mzjisho[kanji_addr];
-        }
+		case 0xb9:
+			return mzkanji[((kanji_ptr++)<<1)+1];                
 
-        if(ioport[0xb8]&0x40) { // Change Endian
+		case 0xba:
+            return bitreverse[mzkanji[kanji_ptr<<1]];
 
-            uint8_t rb=0;
+		case 0xbb:
+            return bitreverse[mzkanji[(kanji_ptr++)<<1+1]];
 
-            for(int i=0;i<8;i++) {
-                if(b&(1<<i)){
-                    rb|=(1<<(7-i));
-                }
-            }   
-            b=rb;
-        }
+         case 0xd8:
+            return ~fdc_read_status();
 
-        return b;
-
-#endif
-
-         case 0xd8: // FDC is absent.
          case 0xd9:
+             return ~fdc_read_track();
 
-             return 0xff;
+        case 0xda:
+            return ~fdc_read_sector();
 
+        case 0xdb:
+            return ~fdc_read();
 
+        case 0xdc:
+            return fdc_read_control2();
+
+        case 0xdd:
+            return fdc_read_control1();
 
         default:
 
@@ -3169,15 +2632,15 @@ static void io_write(void *context, uint16_t address, uint8_t data)
 
             ioport[0xe0]=data;
 
-            if(data&0x10) {
-                redraw();
-            } else {
-                if((machinetype==0)&&(videotype==0)) {
-                    video_cls();
-                } else {
-                    redraw();
-                }
-            }
+            // if(data&0x10) {
+            //     redraw();
+            // } else {
+            //     if((machinetype==0)&&(videotype==0)) {
+            //         video_cls();
+            //     } else {
+            //         redraw();
+            //     }
+            // }
 
             return;
 
@@ -3186,9 +2649,7 @@ static void io_write(void *context, uint16_t address, uint8_t data)
             if((data&0x8)==0) {
                 rombank=0;
                 if(ioport[0xe2]&8) {
-                    printf("[IPL]");
-//                    Z80RESET(&cpu);
-//                    z80_instant_reset(&cpu);
+//                    printf("[IPL]");
                     exec_reset=1;
                 }
 
@@ -3197,9 +2658,7 @@ static void io_write(void *context, uint16_t address, uint8_t data)
             if(data&0x2) {
                 rombank=1;
                 if((ioport[0xe2]&2)==0) {
-                    printf("[RAM]");
-//                    Z80RESET(&cpu);  
-//                    z80_instant_reset(&cpu);
+//                    printf("[RAM]");
                     exec_reset=1;
                 }
       
@@ -3230,27 +2689,20 @@ static void io_write(void *context, uint16_t address, uint8_t data)
                 if(b==3) {
                     if((data&1)==0) {
                         rombank=0; 
-                    }
-
-                    if(ioport[0xe2]&8) {
-                        printf("[IPL]");
-
-//                        Z80RESET(&cpu);   
-//                        z80_instant_reset(&cpu);
-                        exec_reset=1;
+                        if(ioport[0xe2]&8) {
+//                        printf("[IPL]");
+                            exec_reset=1;
+                        }
                     }
                 }
 
                 if(b==1) {
                     if(data&1) {
                         rombank=1; 
-                    }
-
-                    if((ioport[0xe2]&2)==0) {
-                        printf("[RAM]");
-//                        Z80RESET(&cpu);  
-//                        z80_instant_reset(&cpu);
-                        exec_reset=1;
+                        if((ioport[0xe2]&2)==0) {
+//                        printf("[RAM]");
+                            exec_reset=1;
+                        }
                     }
                 }
 
@@ -3328,19 +2780,20 @@ static void io_write(void *context, uint16_t address, uint8_t data)
 
             break;
 
-#ifdef USE_KANJI
-    case 0xb9:  // Set Kanji ptr
+        case 0xb8:  
+	    	kanji_ptr=(kanji_ptr & 0xff00) | data ;
+            return;
 
-    kanji_addr=(address&0xff00)+data;
+        case 0xb9: 
+			kanji_ptr=(kanji_ptr & 0x00ff) | (data << 8);
+            return;
 
-//    printf("[KANJI:%x,%x,%x]",kanji_addr,address,data);
+//		case 0xba:
+//            return;
 
-    if(ioport[0xb8]&0x80) { // KANJI ROM
-        kanji_ptr=kanji_addr<<5;
-    } else {
-        jisho_ptr=kanji_addr<<5;
-    }
-#endif
+    	case 0xbb: 
+			kanji_ptr++;
+            return;
 
         case 0xe9: // PIOA
 
@@ -3458,8 +2911,32 @@ static void io_write(void *context, uint16_t address, uint8_t data)
     case 0xf5:
     case 0xf6:
         ioport[addr]=data;
-        redraw();
         break;
+
+
+    case 0xd8:
+        fdc_command_write(~data);
+        return;
+
+    case 0xd9:
+        fdc_write_track(~data);
+        return;
+
+    case 0xda:
+        fdc_write_sector(~data);
+        return;
+
+    case 0xdb:
+        fdc_write(~data);
+        return;
+
+    case 0xdc:
+        fdc_write_control2(data);
+        return;
+
+    case 0xdd:
+        fdc_write_control1(data);
+        return;
 
     default:
 
@@ -3475,17 +2952,17 @@ static void io_write(void *context, uint16_t address, uint8_t data)
 
 void main_core1(void) {
 
-    uint32_t redraw_start,redraw_length;
-
     multicore_lockout_victim_init();
 
     scanline=0;
 
-    // set virtual Hsync timer
+    // set Hsync timer
 
-    add_repeating_timer_us(63,hsync_handler,NULL  ,&timer);
+    irq_set_exclusive_handler (PIO0_IRQ_0, hsync_handler);
+    irq_set_enabled(PIO0_IRQ_0, true);
+    pio_set_irq0_source_enabled (pio0, pis_interrupt0 , true);
 
-    while(1) { // Wait framebuffer redraw command
+    while(1) { 
         
         tight_loop_contents();
 
@@ -3497,6 +2974,8 @@ int main() {
     uint32_t menuprint=0;
     uint32_t filelist=0;
     uint32_t subcpu_wait;
+
+    uint32_t cpu_cycles,cpu_hsync;
 
     static uint32_t hsync_wait,vsync_wait;
 
@@ -3531,6 +3010,7 @@ int main() {
 
     tuh_init(BOARD_TUH_RHPORT);
 
+    memcpy(mzfont,mzfont_rom,0x800);
 
     video_cls();
 
@@ -3563,6 +3043,8 @@ int main() {
        lfs_mount(&lfs,&PICO_FLASH_CFG);
    }
 
+    lfs_handler=lfs;
+
     menumode=1;  // Pause emulator
 
 //  setup emulator 
@@ -3572,6 +3054,10 @@ int main() {
     // qd_ptr=0;
     // siob[5]=0;
 
+    for(int i=0;i<4;i++) {
+        fd_drive_status[i]=0;   
+    }
+
     for(int i=0;i<16;i++) {
         keymatrix[i]=0xff;
     }
@@ -3580,6 +3066,8 @@ int main() {
     tape_ready=0;
 
     ioport[0xe0]=0xff;
+
+    fdc_init();
 
     // cpu.memRead = mem_read;
     // cpu.memWrite = mem_write;
@@ -3628,7 +3116,7 @@ int main() {
         // }
 
 //        Z80Execute(&cpu);
-        z80_run(&cpu,1);
+        cpu_cycles += z80_run(&cpu,1);
         cpu_clocks++;
 
         if(exec_reset) {
@@ -3670,9 +3158,17 @@ int main() {
         //     i8253_enable_irq=0; 
         // }
 
+        if((cpu_cycles-cpu_hsync)>CPULIMIT ) { 
+
+            while(video_hsync==0) ;
+            cpu_hsync=cpu_cycles;
+//            video_hsync=0;
+        }
+
+
         if(video_hsync==1) {
             hsync_wait++;
-            if(hsync_wait>30) {
+            if(hsync_wait>5) {
                 video_hsync=0;
                 hsync_wait=0;
             }
@@ -3744,22 +3240,44 @@ int main() {
 
             if(menuitem==2) { fbcolor=0x70; } else { fbcolor=7; } 
 //            if(qd_status==0) {
-                video_print("Direct Load");
+                video_print("CMT Direct Load");
 //            } else {
 //                sprintf(str,"QD: %8s",qd_filename);
 //                video_print(str);
 //            }
 
             cursor_x=3;
-            cursor_y=13;
+            cursor_y=12;
 
             if(menuitem==3) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(fd_drive_status[0]==0) {
+                video_print("FD1: empty");
+            } else {
+                sprintf(str,"FD1: %8s",fd1_filename);
+                video_print(str);
+            }
+
+            cursor_x=3;
+            cursor_y=13;
+
+            if(menuitem==4) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(fd_drive_status[1]==0) {
+                video_print("FD2: empty");
+            } else {
+                sprintf(str,"FD2: %8s",fd2_filename);
+                video_print(str);
+            }
+
+            cursor_x=3;
+            cursor_y=15;
+
+            if(menuitem==5) { fbcolor=0x70; } else { fbcolor=7; } 
             video_print("DELETE File");
 
             cursor_x=3;
-            cursor_y=14;
+            cursor_y=16;
 
-            if(menuitem==4) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(menuitem==6) { fbcolor=0x70; } else { fbcolor=7; } 
             if(videotype==0) {
                 video_print("Monitor:Color");
             } else {
@@ -3767,9 +3285,9 @@ int main() {
             }
 
             cursor_x=3;
-            cursor_y=15;
+            cursor_y=17;
 
-            if(menuitem==5) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(menuitem==7) { fbcolor=0x70; } else { fbcolor=7; } 
             if(machinetype==0) {
                 video_print("Mode:MZ-2000");
             } else {
@@ -3777,15 +3295,15 @@ int main() {
             }
 
             cursor_x=3;
-            cursor_y=16;
-            if(menuitem==6) { fbcolor=0x70; } else { fbcolor=7; } 
+            cursor_y=18;
+            if(menuitem==8) { fbcolor=0x70; } else { fbcolor=7; } 
             video_print("Reset");
 
 
             cursor_x=3;
-            cursor_y=17;
+            cursor_y=19;
 
-            if(menuitem==7) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(menuitem==9) { fbcolor=0x70; } else { fbcolor=7; } 
             video_print("IPL Reset");
 
 // TEST
@@ -3795,11 +3313,12 @@ int main() {
             //      sprintf(str,"%04x %ld %x %x %x %x",cpu.PC,cpu_clocks,i8253[0],i8253_counter[0],i8253[2],i8253_counter[2]);
             //      video_print(str);
 
-//              cursor_x=3;
-//               cursor_y=18;
-//  //                 sprintf(str,"%04x %02x",cpu.PC,mainram[cpu.PC]);
-//                      sprintf(str,"%04x %02x %02x %02x %02x",Z80_PC(cpu),rombank,mainram[0],mainram[1],mainram[2]);
-//                   video_print(str);
+//               cursor_x=3;
+//                cursor_y=20;
+// //  //                 sprintf(str,"%04x %02x",cpu.PC,mainram[cpu.PC]);
+// //                      sprintf(str,"%04x %02x %02x %02x %02x",Z80_PC(cpu),rombank,mainram[0],mainram[1],mainram[2]);
+//             sprintf(str,"%02x %02x %02x %02x %04x",fdc_read_track(),fdc_read_sector(),fdc_read_control1(),fdc_read_control2(),Z80_PC(cpu));
+//             video_print(str);
 
             if(filelist==0) {
                 draw_files(-1,0);
@@ -3819,7 +3338,7 @@ int main() {
 
                 if(keypressed==0x51) { // Down
                     keypressed=0;
-                    if(menuitem<7) menuitem++; 
+                    if(menuitem<9) menuitem++; 
                 }
 
                 if(keypressed==0x28) {  // Enter
@@ -3889,7 +3408,41 @@ int main() {
 
                     }
 
-                    if(menuitem==3) { // Delete
+                    if(menuitem==3) {  // FD1
+                        if(fd_drive_status[0]==0) {
+
+                            uint32_t res=file_selector();
+
+                            if(res==0) {
+                                memcpy(fd1_filename,filename,16);
+                                lfs_file_open(&lfs,&fd_drive[0],fd1_filename,LFS_O_RDONLY);
+                                fdc_check(0);
+                            }
+                        } else {
+                            lfs_file_close(&lfs,&fd_drive[0]);
+                            fd_drive_status[0]=0;
+                        }
+                        menuprint=0;
+                    }
+
+                    if(menuitem==4) {  // FD2
+                        if(fd_drive_status[1]==0) {
+
+                            uint32_t res=file_selector();
+
+                            if(res==0) {
+                                memcpy(fd2_filename,filename,16);
+                                lfs_file_open(&lfs,&fd_drive[1],fd2_filename,LFS_O_RDONLY);
+                                fdc_check(1);
+                            }
+                        } else {
+                            lfs_file_close(&lfs,&fd_drive[1]);
+                            fd_drive_status[1]=0;
+                        }
+                        menuprint=0;
+                    }
+
+                    if(menuitem==5) { // Delete
 
                         if((load_enabled==0)&&(save_enabled==0)) {
                             uint32_t res=enter_filename();
@@ -3903,7 +3456,7 @@ int main() {
 
                     }
 
-                    if(menuitem==4) { // color change
+                    if(menuitem==6) { // color change
                         menuprint=0;
                         if(machinetype==0) {
                             if(videotype==0) {
@@ -3915,7 +3468,7 @@ int main() {
 
                     }
 
-                    if(menuitem==5) { // Mode change
+                    if(menuitem==7) { // Mode change
                         menuprint=0;
                         if(machinetype==0) {
                             machinetype=1;
@@ -3924,22 +3477,18 @@ int main() {
                         }
                     }
 
-                    if(menuitem==6) { // Reset
+                    if(menuitem==8) { // Reset
                         menumode=0;
                         menuprint=0;
-                        redraw();
-                    
+
+                        fdc_init();
+
 //                        Z80RESET(&cpu);
                         z80_instant_reset(&cpu);
-                        // if(cputrace) {
-                        //     cputrace=0;
-                        // } else {
-                        //     cputrace=1;
-                        // }
 
                     }
 
-                    if(menuitem==7) { // PowerCycle
+                    if(menuitem==9) { // PowerCycle
                         menumode=0;
                         menuprint=0;
 
@@ -3953,14 +3502,12 @@ int main() {
                         vrambank=0;
                         rombank=0;
 
-                        redraw();
+                        fdc_init();
 
 //                        Z80RESET(&cpu);
                         z80_instant_reset(&cpu);
 
                     }
-
-
 
                 }
 
@@ -3968,7 +3515,6 @@ int main() {
                     keypressed=0;
                     menumode=0;
                     menuprint=0;
-                    redraw();
                 //  break;     // escape from menu
                 }
 
